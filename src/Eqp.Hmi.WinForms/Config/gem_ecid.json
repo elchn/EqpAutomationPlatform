@@ -1,0 +1,5 @@
+﻿{
+  "DefaultCommState": 1,
+  "EstablishCommunicationsTimeoutMs": 5000,
+  "ProbeDownTimeoutMs": 3000
+}
