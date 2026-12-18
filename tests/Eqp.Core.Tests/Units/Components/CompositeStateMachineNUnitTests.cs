@@ -3,7 +3,6 @@ using System.Collections.Concurrent;
 
 namespace Eqp.Core.Tests.Units.Components;
 
-
 [TestFixture]
 public class CompositeStateMachineNUnitTests
 {
@@ -22,7 +21,7 @@ public class CompositeStateMachineNUnitTests
         _level2Probe = new ProbeStageSubMachine();
         _root = new RootProcessMachine();
 
-        // 2. 乐高式流式组装为 3 层嵌套复合状态机：
+        // 2. 流式组装为 3 层嵌套复合状态机：
         // Root (EXECUTING) -> ProbeStage (PROBING) -> MercuryContact (CAPACITANCE_SAMPLING)
         _level2Probe.AttachSubMachine(ProbeState.PROBING, _level3Contact);
         _root.AttachSubMachine(RootState.EXECUTING, _level2Probe);
@@ -83,7 +82,7 @@ public class CompositeStateMachineNUnitTests
     [Test]
     public void CSM03_DeepHistory_SingleLevel_RestoresExactPreviousSubstate()
     {
-        // 场景 A：在 SETUP 阶段暂停 -> 恢复时必须精准回到 SETUP（不能跳去 EXECUTING）
+        // 场景 A：在 SETUP 阶段暂停 -> 恢复时必须精准回到 SETUP
         _root.Fire(RootTrigger.START);
         Assert.That(_root.CurrentState, Is.EqualTo(RootState.SETUP));
 
@@ -151,34 +150,38 @@ public class CompositeStateMachineNUnitTests
         Assert.That(_level2Probe.CurrentState, Is.EqualTo(ProbeState.DORMANT));
         Assert.That(_level3Contact.CurrentState, Is.EqualTo(ContactState.DORMANT));
 
-        // 3. 开启新一轮工艺 -> 必须从 SETUP -> EXECUTING/ALIGNING 重新开始，绝不能残留上一次的 CAPACITANCE_SAMPLING
+        // 3. 开启新一轮工艺 -> 必须从 SETUP -> EXECUTING/ALIGNING 重新开始
         _root.Fire(RootTrigger.START);
         _root.Fire(RootTrigger.SETUP_DONE);
         Assert.That(_root.GetFullStatePath(), Is.EqualTo("EXECUTING/ALIGNING"));
     }
 
     // =========================================================================
-    // CSM-06: 事件冒泡轨迹验证与非活跃子机隔离
+    // CSM-06: 事件冒泡轨迹验证、_transitionDepth 收口去重与非活跃子机隔离
     // =========================================================================
     [Test]
-    public void CSM06_EventBubbling_LeafChangeBubblesToRoot_InactiveSubMachineIsIgnored()
+    public void CSM06_EventBubbling_TransitionDepthDeduplicates_AndInactiveSubMachineIsIgnored()
     {
         // 1. 顶层处于 IDLE 时，第 2/3 层处于 DORMANT，即使误发内部触发器也不应冒泡污染顶层
         Assert.That(_level2Probe.Fire(ProbeTrigger.ALIGN_DONE), Is.False);
         Assert.That(_pathHistory, Is.Empty);
 
-        // 2. 正常推进全流程，验证顶层 StatePathChanged 按严格顺序收到每一层的变迁冒泡
+        // 2. 正常推进全流程，验证 _transitionDepth 收口屏障保证每次跃迁只发布唯一一次最终稳定路径
         _root.Fire(RootTrigger.START);                             // 1: SETUP
         _root.Fire(RootTrigger.SETUP_DONE);                        // 2: EXECUTING/ALIGNING
         _level2Probe.Fire(ProbeTrigger.ALIGN_DONE);                // 3: EXECUTING/PROBING/NEEDLE_LOWERING
         _level3Contact.Fire(ContactTrigger.CONTACT_STABLE);        // 4: EXECUTING/PROBING/CAPACITANCE_SAMPLING
-        _root.Fire(RootTrigger.COMPLETE);                          // 5: IDLE
+        _root.Fire(RootTrigger.PAUSE);                             // 5: PAUSED
+        _root.Fire(RootTrigger.RESUME);                            // 6: EXECUTING/PROBING/CAPACITANCE_SAMPLING
+        _root.Fire(RootTrigger.COMPLETE);                          // 7: IDLE
 
         var expectedTrajectory = new[]
         {
             "SETUP",
             "EXECUTING/ALIGNING",
             "EXECUTING/PROBING/NEEDLE_LOWERING",
+            "EXECUTING/PROBING/CAPACITANCE_SAMPLING",
+            "PAUSED",
             "EXECUTING/PROBING/CAPACITANCE_SAMPLING",
             "IDLE"
         };
@@ -187,17 +190,21 @@ public class CompositeStateMachineNUnitTests
     }
 
     // =========================================================================
-    // CSM-07: 非法时机触发 PAUSE 不破坏已有历史状态
+    // CSM-07: 非法时机触发 PAUSE 不破坏历史状态 & 重复挂载防呆
     // =========================================================================
     [Test]
-    public void CSM07_InvalidPauseOrResume_DoesNotCorruptStateOrHistory()
+    public void CSM07_InvalidPauseAndDuplicateAttachment_BehavesSafely()
     {
+        // 1. 重复挂载同一个宿主状态应抛出 InvalidOperationException
+        Assert.Throws<InvalidOperationException>(() =>
+            _root.AttachSubMachine(RootState.EXECUTING, new ProbeStageSubMachine()));
+
+        // 2. 已经处于 PAUSED 时再次重复触发 PAUSE 应返回 false，且不破坏之前保存的 EXECUTING 快照
         _root.Fire(RootTrigger.START);
         _root.Fire(RootTrigger.SETUP_DONE);
         _root.Fire(RootTrigger.PAUSE);
         Assert.That(_root.CurrentState, Is.EqualTo(RootState.PAUSED));
 
-        // 已经处于 PAUSED 时再次重复触发 PAUSE 应返回 false，且不破坏之前保存的 EXECUTING 快照
         Assert.That(_root.Fire(RootTrigger.PAUSE), Is.False);
         Assert.That(_root.Fire(RootTrigger.RESUME), Is.True);
         Assert.That(_root.CurrentState, Is.EqualTo(RootState.EXECUTING));
@@ -221,7 +228,6 @@ public class CompositeStateMachineNUnitTests
                 _root.Fire(RootTrigger.RESUME);
                 _root.Fire(RootTrigger.COMPLETE);
                 _ = _root.GetFullStatePath();
-
             }
         });
         var observerTask = Task.Run(() =>
@@ -235,14 +241,12 @@ public class CompositeStateMachineNUnitTests
         var allTasks = Task.WhenAll(workerTask, observerTask);
         var completed = await Task.WhenAny(allTasks, Task.Delay(TimeSpan.FromSeconds(5)));
         Assert.That(completed, Is.SameAs(allTasks), "并发执行复合状态机流转与路径查询不应发生死锁");
-        await allTasks; // 确保内部无未捕获异常
+        await allTasks;
         Assert.That(_root.CurrentState, Is.EqualTo(RootState.IDLE));
     }
-
     // =========================================================================
     // 测试桩定义：3 层嵌套复合状态机体系
     // =========================================================================
-    // --- 第 1 层：顶层工艺状态机 ---
     private enum RootState { IDLE, PROCESS_GROUP, SETUP, EXECUTING, PAUSED }
     private enum RootTrigger { START, SETUP_DONE, PAUSE, RESUME, COMPLETE, ABORT }
     private sealed class RootProcessMachine : CompositeStateMachine<RootState, RootTrigger>
@@ -268,7 +272,6 @@ public class CompositeStateMachineNUnitTests
         }
         protected override bool IsPauseTrigger(RootTrigger trigger) => trigger == RootTrigger.PAUSE;
     }
-    // --- 第 2 层：探针台控制子状态机 ---
     private enum ProbeState { DORMANT, ACTIVE_GROUP, ALIGNING, PROBING, SUSPENDED }
     private enum ProbeTrigger { ACTIVATE, ALIGN_DONE, SUSPEND, RESTORE, RESET }
     private sealed class ProbeStageSubMachine : CompositeStateMachine<ProbeState, ProbeTrigger>
@@ -297,7 +300,6 @@ public class CompositeStateMachineNUnitTests
         protected override void OnRestoreFromSnapshot() { if (Machine.CanFire(ProbeTrigger.RESTORE)) Machine.Fire(ProbeTrigger.RESTORE); }
         protected override void OnResetToDormant() { if (Machine.CanFire(ProbeTrigger.RESET)) Machine.Fire(ProbeTrigger.RESET); }
     }
-    // --- 第 3 层：汞针接触微动作子状态机 ---
     private enum ContactState { DORMANT, ACTIVE_GROUP, NEEDLE_LOWERING, CAPACITANCE_SAMPLING, SUSPENDED }
     private enum ContactTrigger { ACTIVATE, CONTACT_STABLE, SUSPEND, RESTORE, RESET }
     private sealed class MercuryContactSubMachine : CompositeStateMachine<ContactState, ContactTrigger>

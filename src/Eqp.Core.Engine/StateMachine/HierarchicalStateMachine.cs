@@ -16,6 +16,7 @@ public abstract class CompositeStateMachine<TState, TTrigger> : ICompositeStateM
 
     private string _lastPublishedPath = string.Empty;
     private bool _isSuspended;
+    private int _transitionDepth;
 
     public abstract string NodeName { get; }
 
@@ -31,7 +32,7 @@ public abstract class CompositeStateMachine<TState, TTrigger> : ICompositeStateM
         Machine = new StateMachine<TState, TTrigger>(initialState);
         _lastPublishedPath = initialState.ToString()!;
 
-        // 本级状态跃迁时自动向外冒泡最新完整路径
+        // 本级状态跃迁时尝试向外冒泡（若处于 _transitionDepth > 0 级联过渡期，将由最外层统一收口发布）
         Machine.OnTransitioned(_ => BubblePathChanged());
     }
 
@@ -40,8 +41,13 @@ public abstract class CompositeStateMachine<TState, TTrigger> : ICompositeStateM
     /// </summary>
     public ICompositeStateMachine<TState, TTrigger> AttachSubMachine(TState hostState, IStateMachineNode subMachine)
     {
+        if (subMachine == null) throw new ArgumentNullException(nameof(subMachine));
+
         lock (StateLock)
         {
+            if (_attachedSubMachines.ContainsKey(hostState))
+                throw new InvalidOperationException($"Host state '{hostState}' already has an attached sub-machine.");
+
             _attachedSubMachines[hostState] = subMachine;
 
             // 1. 订阅子状态机的路径变更事件，自动向更上层父机冒泡
@@ -108,12 +114,34 @@ public abstract class CompositeStateMachine<TState, TTrigger> : ICompositeStateM
 
     public bool Fire(TTrigger trigger)
     {
+        bool shouldBubble = false;
+
         lock (StateLock)
         {
             if (!Machine.CanFire(trigger)) return false;
-            Machine.Fire(trigger);
-            return true;
+
+            _transitionDepth++;
+            try
+            {
+                Machine.Fire(trigger);
+            }
+            finally
+            {
+                _transitionDepth--;
+                if (_transitionDepth == 0)
+                {
+                    shouldBubble = true;
+                }
+            }
         }
+
+        // 在 StateLock 外部收口触发外部事件通知，杜绝锁内回调死锁与中间瞬态泄漏
+        if (shouldBubble)
+        {
+            BubblePathChanged();
+        }
+
+        return true;
     }
 
     // =========================================================================
@@ -121,36 +149,62 @@ public abstract class CompositeStateMachine<TState, TTrigger> : ICompositeStateM
     // =========================================================================
     void IStateMachineNode.ActivateOrRestore()
     {
+        bool shouldBubble = false;
+
         lock (StateLock)
         {
-            if (_isSuspended)
+            _transitionDepth++;
+            try
             {
-                _isSuspended = false;
-                OnRestoreFromSnapshot();
-            }
-            else
-            {
-                OnActivateFresh();
-            }
+                if (_isSuspended)
+                {
+                    _isSuspended = false;
+                    OnRestoreFromSnapshot();
+                }
+                else
+                {
+                    OnActivateFresh();
+                }
 
-            if (_attachedSubMachines.TryGetValue(Machine.State, out var child))
+                if (_attachedSubMachines.TryGetValue(Machine.State, out var child))
+                {
+                    child.ActivateOrRestore();
+                }
+            }
+            finally
             {
-                child.ActivateOrRestore();
+                _transitionDepth--;
+                if (_transitionDepth == 0)
+                {
+                    shouldBubble = true;
+                }
             }
         }
-        BubblePathChanged();
+
+        if (shouldBubble)
+        {
+            BubblePathChanged();
+        }
     }
 
     void IStateMachineNode.SuspendAndSnapshot()
     {
         lock (StateLock)
         {
-            if (_attachedSubMachines.TryGetValue(Machine.State, out var child))
+            _transitionDepth++;
+            try
             {
-                child.SuspendAndSnapshot();
+                if (_attachedSubMachines.TryGetValue(Machine.State, out var child))
+                {
+                    child.SuspendAndSnapshot();
+                }
+                _isSuspended = true;
+                OnSaveSnapshotAndSuspend();
             }
-            _isSuspended = true;
-            OnSaveSnapshotAndSuspend();
+            finally
+            {
+                _transitionDepth--;
+            }
         }
     }
 
@@ -158,17 +212,31 @@ public abstract class CompositeStateMachine<TState, TTrigger> : ICompositeStateM
     {
         lock (StateLock)
         {
-            if (_attachedSubMachines.TryGetValue(Machine.State, out var child))
+            _transitionDepth++;
+            try
             {
-                child.DeactivateAndReset();
+                if (_attachedSubMachines.TryGetValue(Machine.State, out var child))
+                {
+                    child.DeactivateAndReset();
+                }
+                _isSuspended = false;
+                OnResetToDormant();
             }
-            _isSuspended = false;
-            OnResetToDormant();
+            finally
+            {
+                _transitionDepth--;
+            }
         }
     }
 
     private void BubblePathChanged()
     {
+        // 处于多层级联跃迁过渡期时静默抑制，等待最外层 Fire() 收口后统一发布
+        lock (StateLock)
+        {
+            if (_transitionDepth > 0) return;
+        }
+
         var fullPath = GetFullStatePath();
         var prev = Interlocked.Exchange(ref _lastPublishedPath, fullPath);
         if (prev != fullPath)
@@ -177,7 +245,7 @@ public abstract class CompositeStateMachine<TState, TTrigger> : ICompositeStateM
         }
     }
 
-    // 子状态机按需覆写的生命周期钩子（默认提供空实现，非嵌套根节点无需覆写）
+    // 子状态机按需覆写的生命周期钩子
     protected abstract bool IsPauseTrigger(TTrigger trigger);
     protected virtual void OnActivateFresh() { }
     protected virtual void OnSaveSnapshotAndSuspend() { }
