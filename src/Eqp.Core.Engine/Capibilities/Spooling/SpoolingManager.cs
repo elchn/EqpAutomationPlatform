@@ -3,6 +3,7 @@ using Eqp.Core.Abstractions.Models;
 using Stateless;
 using System.Collections.Concurrent;
 using System.Text.Json;
+using Eqp.Core.Abstractions.Spooling;
 
 namespace Eqp.Core.Engine.Capibilities.Spooling;
 

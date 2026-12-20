@@ -2,9 +2,9 @@
 using Eqp.Core.Abstractions.Constants;
 using Eqp.Core.Abstractions.DataCollection;
 using Eqp.Core.Engine.Bus;
-using Eqp.Core.Engine.Capabilities.DataCollection;
+using Eqp.Core.Engine.Capibilities.DataCollection;
 
-namespace Eqp.Core.Engine.Capabilities.Alarm;
+namespace Eqp.Core.Engine.Capibilities.Alarm;
 
 public sealed class GemAlarmManager
 {

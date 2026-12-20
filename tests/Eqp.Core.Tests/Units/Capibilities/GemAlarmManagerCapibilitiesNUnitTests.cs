@@ -3,8 +3,8 @@ using Eqp.Core.Abstractions.Alarm;
 using Eqp.Core.Abstractions.Constants;
 using Eqp.Core.Abstractions.DataCollection;
 using Eqp.Core.Engine.Bus;
-using Eqp.Core.Engine.Capabilities.Alarm;
-using Eqp.Core.Engine.Capabilities.DataCollection;
+using Eqp.Core.Engine.Capibilities.Alarm;
+using Eqp.Core.Engine.Capibilities.DataCollection;
 using NUnit.Framework;
 using static Eqp.Core.Tests.Helpers.Tools;
 

@@ -1,7 +1,7 @@
 using System.Collections.Concurrent;
 using Eqp.Core.Abstractions.DataCollection;
 
-namespace Eqp.Core.Engine.Capabilities.DataCollection;
+namespace Eqp.Core.Engine.Capibilities.DataCollection;
 
 public sealed class VariableRegistry : IVariableRegistry
 {

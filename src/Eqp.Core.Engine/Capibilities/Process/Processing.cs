@@ -7,7 +7,7 @@
 //using Eqp.Core.Abstractions.Constants;
 //using Eqp.Core.Abstractions.Interfaces;
 //using Eqp.Core.Engine.Bus;
-//using Eqp.Core.Engine.Capabilities.Alarm;
+//using Eqp.Core.Engine.Capibilities.Alarm;
 //using Eqp.Core.Engine.StateMachine;
 
 //namespace Eqp.Core.Engine.Capibilities.Process;

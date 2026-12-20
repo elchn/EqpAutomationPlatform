@@ -1,14 +1,18 @@
 using Eqp.Core.Abstractions.Constants;
 using Eqp.Core.Abstractions.DataCollection;
+using Eqp.Core.Abstractions.Persistence;
 using Eqp.Core.Engine.Bus;
-using Eqp.Core.Engine.Capabilities.DataCollection;
+using Eqp.Core.Engine.Capibilities.DataCollection;
+using Eqp.Core.Engine.Persistence;
+using Microsoft.Data.Sqlite;
 using NUnit.Framework;
 using System.Collections.Concurrent;
 using static Eqp.Core.Tests.Helpers.Tools;
 
 namespace Eqp.Core.Tests.Units.Capibilities;
 
-[TestFixture]
+[TestFixture(false)] // JSON atomic file backend
+[TestFixture(true)]  // SQLite relational database backend
 public class GemDataCollectionNUnitTests
 {
     private const uint SvidTemp = 1001;
@@ -23,29 +27,38 @@ public class GemDataCollectionNUnitTests
     private const uint CeidWaferMeasured = 5001;
     private const uint CeidTempLimitZoneChanged = 5002;
 
+    private readonly bool _useSqlite;
+    private string _tempDir = string.Empty;
+    private string _sqliteConnStr = string.Empty;
+
     private PriorityCentralMediator _bus = null!;
-    private InMemoryDataCollectionStore _store = null!;
+    private IKeyValueSnapshotStore<string, ReportConfigSnapshot> _reportStore = null!;
+    private IKeyValueSnapshotStore<uint, List<VariableLimitSpec>> _limitsStore = null!;
     private GemDataCollectionEngine _sut = null!;
+
+    public GemDataCollectionNUnitTests(bool useSqlite)
+    {
+        _useSqlite = useSqlite;
+    }
 
     [SetUp]
     public void SetUp()
     {
-        _bus = new PriorityCentralMediator();
-        _store = new InMemoryDataCollectionStore();
+        _tempDir = Path.Combine(Path.GetTempPath(), "GemDataCollectionTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_tempDir);
 
-        var limitCeidMap = new Dictionary<uint, uint>
+        string dbPath = Path.Combine(_tempDir, "dc_test.db");
+        _sqliteConnStr = new SqliteConnectionStringBuilder
         {
-            [SvidTemp] = CeidTempLimitZoneChanged
-        };
+            DataSource = dbPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            DefaultTimeout = 5
+        }.ToString();
 
-        _sut = new GemDataCollectionEngine(
-            bus: _bus,
-            store: _store,
-            vidToLimitCeidMap: limitCeidMap,
-            limitVariableVid: DvLimitVariable,
-            eventLimitVid: DvEventLimit,
-            transitionTypeVid: DvTransitionType);
+        _bus = new PriorityCentralMediator();
+        (_reportStore, _limitsStore) = CreateStores();
 
+        _sut = CreateEngine();
         RegisterStandardVariables(_sut.Variables);
     }
 
@@ -54,6 +67,48 @@ public class GemDataCollectionNUnitTests
     {
         _sut.Dispose();
         await _bus.StopAsync();
+
+        SqliteConnection.ClearAllPools();
+        if (Directory.Exists(_tempDir))
+        {
+            try { Directory.Delete(_tempDir, recursive: true); }
+            catch { /* ignore temp cleanup delay */ }
+        }
+    }
+
+    private (IKeyValueSnapshotStore<string, ReportConfigSnapshot>, IKeyValueSnapshotStore<uint, List<VariableLimitSpec>>) CreateStores()
+    {
+        if (_useSqlite)
+        {
+            return (
+                new RelationalDbSnapshotStore<string, ReportConfigSnapshot>(
+                    () => new SqliteConnection(_sqliteConnStr), "dc_reports", k => k, k => k),
+                new RelationalDbSnapshotStore<uint, List<VariableLimitSpec>>(
+                    () => new SqliteConnection(_sqliteConnStr), "dc_limits", k => k.ToString(), uint.Parse)
+            );
+        }
+
+        return (
+            new JsonFileSnapshotStore<string, ReportConfigSnapshot>(Path.Combine(_tempDir, "dc_reports.json")),
+            new JsonFileSnapshotStore<uint, List<VariableLimitSpec>>(Path.Combine(_tempDir, "dc_limits.json"))
+        );
+    }
+
+    private GemDataCollectionEngine CreateEngine()
+    {
+        var limitCeidMap = new Dictionary<uint, uint>
+        {
+            [SvidTemp] = CeidTempLimitZoneChanged
+        };
+
+        return new GemDataCollectionEngine(
+            bus: _bus,
+            reportSnapshotStore: _reportStore,
+            limitsSnapshotStore: _limitsStore,
+            vidToLimitCeidMap: limitCeidMap,
+            limitVariableVid: DvLimitVariable,
+            eventLimitVid: DvEventLimit,
+            transitionTypeVid: DvTransitionType);
     }
 
     private static void RegisterStandardVariables(IVariableRegistry registry)
@@ -97,6 +152,7 @@ public class GemDataCollectionNUnitTests
         Assert.That(notifiedVal, Is.EqualTo(85.5));
 
         Assert.Throws<KeyNotFoundException>(() => _sut.Variables.UpdateValue(99999, 123));
+        Assert.Throws<KeyNotFoundException>(() => _sut.Variables.GetValue(99999));
     }
 
     // =========================================================================
@@ -182,28 +238,22 @@ public class GemDataCollectionNUnitTests
             [DvWaferId] = "WAFER_01",
             [DvCapacitance] = 12.34
         };
-
         var report = _sut.Reports.BuildEventReportOnTrigger(
-            new CollectionEventTriggerPayload(CeidWaferMeasured, dvSnapshot));
-
+        new CollectionEventTriggerPayload(CeidWaferMeasured, dvSnapshot));
         _sut.Variables.UpdateValue(SvidTemp, 99.9);
-
         Assert.That(report, Is.Not.Null);
         var values = report!.Reports[0].Values;
         Assert.That(values[0], Is.EqualTo(25.0));
         Assert.That(values[1], Is.EqualTo("WAFER_01"));
         Assert.That(values[2], Is.EqualTo(12.34));
     }
-
     [Test]
     public void DC07_IndividualReportQuery_S6F19_ReturnsLiveSvAndZeroLengthForUnavailableDv()
     {
         _sut.Reports.DefineReports(
-            new Dictionary<uint, List<uint>> { [100] = new List<uint> { SvidTemp, EcidTimeout, DvWaferId } },
-            deleteAllIfEmpty: false);
-
+        new Dictionary<uint, List<uint>> { [100] = new List<uint> { SvidTemp, EcidTimeout, DvWaferId } },
+        deleteAllIfEmpty: false);
         _sut.Variables.UpdateValue(SvidTemp, 42.0);
-
         var block = _sut.Reports.QueryIndividualReport(100);
         Assert.That(block, Is.Not.Null);
         Assert.That(block!.Values[0], Is.EqualTo(42.0));
@@ -211,39 +261,52 @@ public class GemDataCollectionNUnitTests
         Assert.That(block.Values[2], Is.InstanceOf<Array>());
         Assert.That(((Array)block.Values[2]).Length, Is.EqualTo(0));
     }
-
     // =========================================================================
-    // 三、 非易失性持久化恢复 (IDataCollectionStore 掉电模拟)
+    // 三、 非易失性持久化恢复 (统一持久化原语 JSON / SQLite 真实掉电模拟)
     // =========================================================================
-
     [Test]
-    public void DC08_Persistence_RestoresReportsLinksEnabledCeidsAndLimitsAfterRestart()
+    public async Task DC08_Persistence_RestoresReportsLinksEnabledCeidsAndLimitsAfterRestart()
     {
+        var outboxReports = new ConcurrentQueue<EventReportOutboxPayload>();
+        _bus.Subscribe(GemDataCollectionEngine.TopicSendS6F11, rpt => outboxReports.Enqueue(rpt), "RestartSpy");
+        _bus.Start();
         _sut.Reports.DefineReports(
-            new Dictionary<uint, List<uint>> { [100] = new List<uint> { SvidTemp } },
-            deleteAllIfEmpty: false);
+        new Dictionary<uint, List<uint>>
+        {
+            [100] = new List<uint> { SvidTemp },
+            [200] = new List<uint> { DvLimitVariable, DvEventLimit, DvTransitionType }
+        },
+        deleteAllIfEmpty: false);
         _sut.Reports.LinkEventReports(
-            new Dictionary<uint, List<uint>> { [CeidWaferMeasured] = new List<uint> { 100 } });
-        _sut.Reports.SetEventReportingEnabled(true, new uint[] { CeidWaferMeasured }, applyToAllIfEmpty: false);
+        new Dictionary<uint, List<uint>>
+        {
+            [CeidWaferMeasured] = new List<uint> { 100 },
+            [CeidTempLimitZoneChanged] = new List<uint> { 200 }
+        });
+        _sut.Reports.SetEventReportingEnabled(
+        true,
+        new uint[] { CeidWaferMeasured, CeidTempLimitZoneChanged },
+        applyToAllIfEmpty: false);
         _sut.Limits.DefineLimits(SvidTemp, new VariableLimitSpec[]
         {
-            new VariableLimitSpec(LimitId: 1, LimitMin: 0, LimitMax: 200, LowerDb: 98.0, UpperDb: 100.0)
+new VariableLimitSpec(LimitId: 1, LimitMin: 0, LimitMax: 200, LowerDb: 98.0, UpperDb: 100.0)
         });
-
+        // 模拟设备彻底断电并重新实例化存储与引擎
         _sut.Dispose();
-        using var restartedEngine = new GemDataCollectionEngine(
-            bus: _bus,
-            store: _store,
-            vidToLimitCeidMap: new Dictionary<uint, uint> { [SvidTemp] = CeidTempLimitZoneChanged },
-            limitVariableVid: DvLimitVariable,
-eventLimitVid: DvEventLimit,
-transitionTypeVid: DvTransitionType);
+        (_reportStore, _limitsStore) = CreateStores();
+        using var restartedEngine = CreateEngine();
         RegisterStandardVariables(restartedEngine.Variables);
+        // 1. 验证报告定义与事件使能已恢复
         restartedEngine.Variables.UpdateValue(SvidTemp, 77.5);
         var report = restartedEngine.Reports.BuildEventReportOnTrigger(
         new CollectionEventTriggerPayload(CeidWaferMeasured));
         Assert.That(report, Is.Not.Null);
         Assert.That(report!.Reports[0].Values[0], Is.EqualTo(77.5));
+        // 2. 验证限值监控阈值已恢复：升温越过 100.0 应自动触发越限事件报告
+        restartedEngine.Variables.UpdateValue(SvidTemp, 102.0);
+        await WaitUntilAsync(() => outboxReports.Count == 1, TimeSpan.FromSeconds(3));
+        Assert.That(outboxReports.TryDequeue(out var limitReport), Is.True);
+        Assert.That(limitReport!.Ceid, Is.EqualTo(CeidTempLimitZoneChanged));
     }
     // =========================================================================
     // 四、 死区限值监控与状态机 (LimitsMonitor - E30 §4.2.4)
@@ -272,7 +335,7 @@ new VariableLimitSpec(1, LimitMin: 0, LimitMax: 200, LowerDb: null, UpperDb: nul
     public void DC10_LimitsMonitor_DeadbandHysteresis_PreventsChatteringInDeadband()
     {
         var events = new List<(uint Vid, IReadOnlyList<uint> Limits, byte Type)>();
-        var monitor = new LimitsMonitor(_sut.Variables, _store, (v, l, t) => events.Add((v, l, t)));
+        using var monitor = new LimitsMonitor(_sut.Variables, _limitsStore, (v, l, t) => events.Add((v, l, t)));
         _sut.Variables.UpdateValue(SvidTemp, 99.0);
         monitor.DefineLimits(SvidTemp, new VariableLimitSpec[]
         {
@@ -294,7 +357,7 @@ new VariableLimitSpec(LimitId: 1, LimitMin: 0, LimitMax: 200, LowerDb: 98.0, Upp
     public void DC11_LimitsMonitor_MultiLimitSimultaneousCrossing_BatchesEventLimitIds()
     {
         var events = new List<(uint Vid, IReadOnlyList<uint> Limits, byte Type)>();
-        var monitor = new LimitsMonitor(_sut.Variables, _store, (v, l, t) => events.Add((v, l, t)));
+        using var monitor = new LimitsMonitor(_sut.Variables, _limitsStore, (v, l, t) => events.Add((v, l, t)));
         var sevenLimits = Enumerable.Range(1, 7).Select(id =>
         new VariableLimitSpec((uint)id, LimitMin: 0, LimitMax: 300, LowerDb: 90.0 + id, UpperDb: 100.0 + id)).ToList();
         _sut.Variables.UpdateValue(SvidTemp, 80.0);
@@ -408,7 +471,7 @@ new VariableLimitSpec(LimitId: 1, LimitMin: 0, LimitMax: 200, LowerDb: 98.0, Upp
         await WaitUntilAsync(() => _sut.Traces.ActiveTraceCount == 0, TimeSpan.FromSeconds(2));
     }
     // =========================================================================
-    // 六、 端到端总线联动闭环 (GemDataCollectionEngine E2E)
+    // 六、 端到端总线联动与全量级联清空 (E2E & S2,F33 Wipe)
     // =========================================================================
     [Test]
     public async Task DC16_EndToEnd_VariableLimitExceed_TriggersHighCeidAndPublishesS6F11Report()
@@ -436,65 +499,22 @@ new VariableLimitSpec(LimitId: 1, LimitMin: 0, LimitMax: 200, LowerDb: 95.0, Upp
         Assert.That(vals[1], Is.EqualTo(new uint[] { 1 }));
         Assert.That(vals[2], Is.EqualTo((byte)0));
     }
-
-    // =========================================================================
-    // 辅助工具与非易失性持久化测试桩
-    // =========================================================================
-    //private static async Task WaitUntilAsync(Func condition, TimeSpan timeout)
-    //{
-    //    var deadline = DateTime.UtcNow + timeout;
-    //    while (!condition())
-    //    {
-    //        if (DateTime.UtcNow > deadline)
-    //            Assert.Fail($"Condition not met within {timeout.TotalSeconds}s.");
-    //        await Task.Delay(5);
-    //    }
-    //}
-
-    private sealed class InMemoryDataCollectionStore : IDataCollectionStore
+    [Test]
+    public void DC17_DynamicReport_S2F33_DeleteAllReports_CascadesToClearEventLinks()
     {
-        private readonly object _lock = new();
-        private ReportConfigSnapshot _reportSnapshot = new(new Dictionary<uint, List<uint>>(), new Dictionary<uint, List<uint>>(), new HashSet<uint>());
-        private Dictionary<uint, List<VariableLimitSpec>> _limitsSnapshot = new();
-
-        public Task SaveReportConfigAsync(ReportConfigSnapshot snapshot)
-        {
-            lock (_lock)
-            {
-                _reportSnapshot = new ReportConfigSnapshot(
-                snapshot.ReportDefinitions.ToDictionary(k => k.Key, v => new List<uint>(v.Value)),
-                snapshot.EventReportLinks.ToDictionary(k => k.Key, v => new List<uint>(v.Value)),
-                new HashSet<uint>(snapshot.EnabledCeids));
-            }
-            return Task.CompletedTask;
-        }
-        public ReportConfigSnapshot LoadReportConfig()
-        {
-            lock (_lock)
-            {
-                return new ReportConfigSnapshot(
-                _reportSnapshot.ReportDefinitions.ToDictionary(k => k.Key, v => new List<uint>(v.Value)),
-                _reportSnapshot.EventReportLinks.ToDictionary(k => k.Key, v => new List<uint>(v.Value)),
-                new HashSet<uint>(_reportSnapshot.EnabledCeids));
-            }
-        }
-
-        public Task SaveLimitsConfigAsync(IReadOnlyDictionary<uint, List<VariableLimitSpec>> limits)
-        {
-            lock (_lock)
-            {
-                _limitsSnapshot = limits.ToDictionary(k => k.Key, v => new List<VariableLimitSpec>(v.Value));
-            }
-            return Task.CompletedTask;
-        }
-
-        public Dictionary<uint, List<VariableLimitSpec>> LoadLimitsConfig()
-        {
-            lock (_lock)
-            {
-                return _limitsSnapshot.ToDictionary(k => k.Key, v => new List<VariableLimitSpec>(v.Value));
-            }
-        }
-
+        _sut.Reports.DefineReports(
+        new Dictionary<uint, List<uint>> { [100] = new List<uint> { SvidTemp }, [101] = new List<uint> { SvidPressure } },
+        deleteAllIfEmpty: false);
+        _sut.Reports.LinkEventReports(
+        new Dictionary<uint, List<uint>> { [CeidWaferMeasured] = new List<uint> { 100, 101 } });
+        _sut.Reports.SetEventReportingEnabled(true, new uint[] { CeidWaferMeasured }, applyToAllIfEmpty: false);
+        // S2,F33 传入空字典且 deleteAllIfEmpty = true -> 必须全量清空报告并级联解除所有事件关联
+        byte drack = _sut.Reports.DefineReports(new Dictionary<uint, List<uint>>(), deleteAllIfEmpty: true);
+        Assert.That(drack, Is.EqualTo(0));
+        Assert.That(_sut.Reports.QueryIndividualReport(100), Is.Null);
+        Assert.That(_sut.Reports.QueryIndividualReport(101), Is.Null);
+        var payload = _sut.Reports.BuildEventReportOnTrigger(new CollectionEventTriggerPayload(CeidWaferMeasured));
+        Assert.That(payload, Is.Not.Null);
+        Assert.That(payload!.Reports, Is.Empty, "全量删除报告后事件报告块必须为空");
     }
 }

@@ -1,37 +1,45 @@
 using Eqp.Core.Abstractions.DataCollection;
+using Eqp.Core.Abstractions.Persistence;
 
-namespace Eqp.Core.Engine.Capabilities.DataCollection;
+namespace Eqp.Core.Engine.Capibilities.DataCollection;
 
 /// <summary>
-/// 实现 E30 §4.2.1 & §4.2.2：支持 S2F33/35/37 动态配置、S6F11 瞬时报告组装、S6F15/19 被动查询及掉电持久化
+/// 实现 E30 §4.2.1 & §4.2.2：支持 S2F33/35/37 动态配置、S6F11 瞬时报告组装、S6F15/19 被动查询及通用快照持久化
 /// </summary>
 public sealed class DynamicReportManager
 {
+    private const string SnapshotKey = "active_report_config";
+
     private readonly IVariableRegistry _registry;
-    private readonly IDataCollectionStore _store;
+    private readonly IKeyValueSnapshotStore<string, ReportConfigSnapshot> _snapshotStore;
     private readonly object _configLock = new();
 
     private Dictionary<uint, List<uint>> _reportDefinitions = new(); // RPTID -> VIDs
     private Dictionary<uint, List<uint>> _eventReportLinks = new();  // CEID -> RPTIDs
     private HashSet<uint> _enabledCeids = new();
-    private readonly Dictionary<uint, EventReportOutboxPayload> _lastEventReports = new(); // 供 S6,F15 查询
+    private readonly Dictionary<uint, EventReportOutboxPayload> _lastEventReports = new();
     private uint _nextDataId;
 
-    public DynamicReportManager(IVariableRegistry registry, IDataCollectionStore store)
+    public DynamicReportManager(
+        IVariableRegistry registry,
+        IKeyValueSnapshotStore<string, ReportConfigSnapshot> snapshotStore)
     {
         _registry = registry;
-        _store = store;
+        _snapshotStore = snapshotStore;
         RestoreFromPersistentStore();
     }
 
     private void RestoreFromPersistentStore()
     {
-        var saved = _store.LoadReportConfig();
-        lock (_configLock)
+        var all = _snapshotStore.LoadAll();
+        if (all.TryGetValue(SnapshotKey, out var saved))
         {
-            _reportDefinitions = saved.ReportDefinitions;
-            _eventReportLinks = saved.EventReportLinks;
-            _enabledCeids = saved.EnabledCeids;
+            lock (_configLock)
+            {
+                _reportDefinitions = saved.ReportDefinitions.ToDictionary(k => k.Key, v => new List<uint>(v.Value));
+                _eventReportLinks = saved.EventReportLinks.ToDictionary(k => k.Key, v => new List<uint>(v.Value));
+                _enabledCeids = new HashSet<uint>(saved.EnabledCeids);
+            }
         }
     }
 
@@ -49,6 +57,16 @@ public sealed class DynamicReportManager
             }
             else
             {
+                // 先全量校验，保证原子性（避免部分写入后才发现某个 VID 不存在）
+                foreach (var (_, vids) in definitions)
+                {
+                    foreach (var vid in vids)
+                    {
+                        if (!_registry.TryGetMetadata(vid, out _))
+                            return 4; // DRACK = 4: 至少一个 VID 不存在
+                    }
+                }
+
                 foreach (var (rptid, vids) in definitions)
                 {
                     if (vids.Count == 0)
@@ -59,16 +77,12 @@ public sealed class DynamicReportManager
                     }
                     else
                     {
-                        foreach (var vid in vids)
-                        {
-                            if (!_registry.TryGetMetadata(vid, out _))
-                                return 4; // DRACK = 4: 至少一个 VID 不存在
-                        }
                         _reportDefinitions[rptid] = new List<uint>(vids);
                     }
                 }
             }
-            PersistSnapshotAsync();
+
+            SaveSnapshotLocked();
             return 0; // DRACK = 0: Accept
         }
     }
@@ -80,23 +94,25 @@ public sealed class DynamicReportManager
     {
         lock (_configLock)
         {
+            // 先全量校验 RPTID 存在性，保证原子性
+            foreach (var (_, rptids) in links)
+            {
+                foreach (var rptid in rptids)
+                {
+                    if (!_reportDefinitions.ContainsKey(rptid))
+                        return 4; // LRACK = 4: 至少一个 RPTID 未定义
+                }
+            }
+
             foreach (var (ceid, rptids) in links)
             {
                 if (rptids.Count == 0)
-                {
                     _eventReportLinks.Remove(ceid);
-                }
                 else
-                {
-                    foreach (var rptid in rptids)
-                    {
-                        if (!_reportDefinitions.ContainsKey(rptid))
-                            return 4; // LRACK = 4: 至少一个 RPTID 未定义
-                    }
                     _eventReportLinks[ceid] = new List<uint>(rptids);
-                }
             }
-            PersistSnapshotAsync();
+
+            SaveSnapshotLocked();
             return 0; // LRACK = 0: Accept
         }
     }
@@ -121,7 +137,8 @@ public sealed class DynamicReportManager
                     else _enabledCeids.Remove(ceid);
                 }
             }
-            PersistSnapshotAsync();
+
+            SaveSnapshotLocked();
             return 0; // ERACK = 0: Accept
         }
     }
@@ -151,8 +168,19 @@ public sealed class DynamicReportManager
 
             var dataId = Interlocked.Increment(ref _nextDataId);
             var payload = new EventReportOutboxPayload(dataId, trigger.Ceid, blocks);
-            _lastEventReports[trigger.Ceid] = payload; // 缓存供 S6,F15 查询
+            _lastEventReports[trigger.Ceid] = payload;
             return payload;
+        }
+    }
+
+    /// <summary>
+    /// 响应 Host S6,F15 (Event Report Request): 查询指定 CEID 最近一次触发的事件报告
+    /// </summary>
+    public EventReportOutboxPayload? QueryLastEventReport(uint ceid)
+    {
+        lock (_configLock)
+        {
+            return _lastEventReports.TryGetValue(ceid, out var payload) ? payload : null;
         }
     }
 
@@ -166,7 +194,6 @@ public sealed class DynamicReportManager
             if (!_reportDefinitions.TryGetValue(rptid, out var vids))
                 return null;
 
-            // E30 §4.2.2.3: DVVAL 在非事件触发查询时若不可用，返回空列表/零长度项
             var values = SampleVariables(vids, discreteDvValues: null, allowMissingDv: true);
             return new ReportDataBlock(rptid, values);
         }
@@ -196,13 +223,14 @@ public sealed class DynamicReportManager
         return result;
     }
 
-    private void PersistSnapshotAsync()
+    private void SaveSnapshotLocked()
     {
         var snapshot = new ReportConfigSnapshot(
             _reportDefinitions.ToDictionary(k => k.Key, v => new List<uint>(v.Value)),
             _eventReportLinks.ToDictionary(k => k.Key, v => new List<uint>(v.Value)),
             new HashSet<uint>(_enabledCeids));
 
-        _ = _store.SaveReportConfigAsync(snapshot);
+        var entry = new KeyValuePair<string, ReportConfigSnapshot>(SnapshotKey, snapshot);
+        _snapshotStore.SaveChanges(new[] { entry }, new Dictionary<string, ReportConfigSnapshot> { [SnapshotKey] = snapshot });
     }
 }

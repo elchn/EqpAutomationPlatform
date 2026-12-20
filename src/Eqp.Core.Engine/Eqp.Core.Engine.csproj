@@ -1,8 +1,11 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <Compile Remove="Capibilities\EquipmentConstants\**" />
     <Compile Remove="Capibilities\Processing\**" />
+    <EmbeddedResource Remove="Capibilities\EquipmentConstants\**" />
     <EmbeddedResource Remove="Capibilities\Processing\**" />
+    <None Remove="Capibilities\EquipmentConstants\**" />
     <None Remove="Capibilities\Processing\**" />
   </ItemGroup>
 

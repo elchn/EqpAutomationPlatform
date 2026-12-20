@@ -3,7 +3,7 @@ using Eqp.Core.Abstractions.Constants;
 using Eqp.Core.Abstractions.DataCollection;
 using Eqp.Core.Engine.Bus;
 
-namespace Eqp.Core.Engine.Capabilities.DataCollection;
+namespace Eqp.Core.Engine.Capibilities.DataCollection;
 
 /// <summary>
 /// 实现 SEMI E30 §4.2.3 Trace Data Collection：

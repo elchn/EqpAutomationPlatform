@@ -1,23 +1,24 @@
 using System.Collections.Concurrent;
 using Eqp.Core.Abstractions.DataCollection;
+using Eqp.Core.Abstractions.Persistence;
 
-namespace Eqp.Core.Engine.Capabilities.DataCollection;
+namespace Eqp.Core.Engine.Capibilities.DataCollection;
 
-public sealed class LimitsMonitor
+public sealed class LimitsMonitor : IDisposable
 {
     private readonly IVariableRegistry _registry;
-    private readonly IDataCollectionStore _store;
-    private readonly Action<uint, IReadOnlyList<uint>, byte> _onZoneTransition; // (VID, CrossedLimitIds, TransitionType)
+    private readonly IKeyValueSnapshotStore<uint, List<VariableLimitSpec>> _limitsStore;
+    private readonly Action<uint, IReadOnlyList<uint>, byte> _onZoneTransition;
 
     private readonly ConcurrentDictionary<uint, VariableLimitTracker> _trackers = new();
 
     public LimitsMonitor(
         IVariableRegistry registry,
-        IDataCollectionStore store,
+        IKeyValueSnapshotStore<uint, List<VariableLimitSpec>> limitsStore,
         Action<uint, IReadOnlyList<uint>, byte> onZoneTransition)
     {
         _registry = registry;
-        _store = store;
+        _limitsStore = limitsStore;
         _onZoneTransition = onZoneTransition;
 
         RestoreFromPersistentStore();
@@ -26,9 +27,10 @@ public sealed class LimitsMonitor
 
     private void RestoreFromPersistentStore()
     {
-        var saved = _store.LoadLimitsConfig();
+        var saved = _limitsStore.LoadAll();
         foreach (var (vid, specs) in saved)
         {
+            if (specs.Count == 0) continue;
             var tracker = _trackers.GetOrAdd(vid, _ => new VariableLimitTracker());
             tracker.ConfigureLimits(specs);
         }
@@ -53,7 +55,6 @@ public sealed class LimitsMonitor
         var tracker = _trackers.GetOrAdd(vid, _ => new VariableLimitTracker());
         tracker.ConfigureLimits(specs);
 
-        // 若当前已有最新采样值，立即评估初始区间（如死区内进入 NO_ZONE）
         try
         {
             var currentVal = Convert.ToDouble(_registry.GetValue(vid));
@@ -61,7 +62,11 @@ public sealed class LimitsMonitor
         }
         catch { /* 忽略初始无值状态 */ }
 
-        PersistLimitsAsync();
+        // 仅增量持久化发生变更的单个 VID 限值记录，同时提供全量快照供 JSON 后端原子写入
+        var changedItem = new KeyValuePair<uint, List<VariableLimitSpec>>(vid, tracker.GetSpecsSnapshot());
+        var fullSnapshot = _trackers.ToDictionary(k => k.Key, v => v.Value.GetSpecsSnapshot());
+        _limitsStore.SaveChanges(new[] { changedItem }, fullSnapshot);
+
         return true;
     }
 
@@ -73,7 +78,6 @@ public sealed class LimitsMonitor
         double numericVal = rawValue is bool b ? (b ? 1.0 : 0.0) : Convert.ToDouble(rawValue);
         var transitions = tracker.Evaluate(numericVal, emitEvents: true);
 
-        // E30 §4.2.4.2: 支持单次采样同时跨越多个相同或相近限值合并上报 EventLimit 列表
         foreach (var group in transitions.GroupBy(t => t.TransitionType))
         {
             var limitIds = group.Select(g => g.LimitId).ToList();
@@ -81,10 +85,9 @@ public sealed class LimitsMonitor
         }
     }
 
-    private void PersistLimitsAsync()
+    public void Dispose()
     {
-        var snapshot = _trackers.ToDictionary(k => k.Key, v => v.Value.GetSpecsSnapshot());
-        _ = _store.SaveLimitsConfigAsync(snapshot);
+        _registry.VariableValueChanged -= OnVariableValueChanged;
     }
 
     private sealed class VariableLimitTracker
@@ -126,16 +129,15 @@ public sealed class LimitsMonitor
                     double lower = spec.LowerDb.Value;
                     LimitZoneState nextState = state;
 
-                    // E30 Table 4.2 状态迁移规则与死区滞回保护
                     if (val >= upper && state != LimitZoneState.AboveLimit)
                     {
                         nextState = LimitZoneState.AboveLimit;
-                        if (emitEvents) triggered.Add((limitId, 0)); // TransitionType = 0: Lower -> Upper
+                        if (emitEvents) triggered.Add((limitId, 0)); // Lower -> Upper
                     }
                     else if (val <= lower && state != LimitZoneState.BelowLimit)
                     {
                         nextState = LimitZoneState.BelowLimit;
-                        if (emitEvents) triggered.Add((limitId, 1)); // TransitionType = 1: Upper -> Lower
+                        if (emitEvents) triggered.Add((limitId, 1)); // Upper -> Lower
                     }
 
                     _limits[limitId] = (spec, nextState);

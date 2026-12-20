@@ -1,11 +1,12 @@
 using Eqp.Core.Abstractions.Constants;
 using Eqp.Core.Abstractions.DataCollection;
+using Eqp.Core.Abstractions.Persistence;
 using Eqp.Core.Engine.Bus;
 
-namespace Eqp.Core.Engine.Capabilities.DataCollection;
+namespace Eqp.Core.Engine.Capibilities.DataCollection;
 
 /// <summary>
-/// E30 Data Collection 统一总线协调枢纽
+/// E30 Data Collection 统一总线协调枢纽（完全基于通用持久化底座）
 /// </summary>
 public sealed class GemDataCollectionEngine : IDisposable
 {
@@ -21,12 +22,12 @@ public sealed class GemDataCollectionEngine : IDisposable
     public IVariableRegistry Variables { get; }
     public DynamicReportManager Reports { get; }
     public LimitsMonitor Limits { get; }
-
     public TraceScheduler Traces { get; }
 
     public GemDataCollectionEngine(
         PriorityCentralMediator bus,
-        IDataCollectionStore store,
+        IKeyValueSnapshotStore<string, ReportConfigSnapshot> reportSnapshotStore,
+        IKeyValueSnapshotStore<uint, List<VariableLimitSpec>> limitsSnapshotStore,
         IReadOnlyDictionary<uint, uint> vidToLimitCeidMap,
         uint limitVariableVid,
         uint eventLimitVid,
@@ -39,11 +40,10 @@ public sealed class GemDataCollectionEngine : IDisposable
         _transitionTypeVid = transitionTypeVid;
 
         Variables = new VariableRegistry();
-        Reports = new DynamicReportManager(Variables, store);
-        Limits = new LimitsMonitor(Variables, store, HandleLimitZoneTransition);
+        Reports = new DynamicReportManager(Variables, reportSnapshotStore);
+        Limits = new LimitsMonitor(Variables, limitsSnapshotStore, HandleLimitZoneTransition);
         Traces = new TraceScheduler(Variables, _bus);
 
-        // 订阅总线上的所有 Collection Event 触发请求
         _bus.Subscribe(TopicCeidTriggered, HandleCollectionEvent, subscriberName: nameof(GemDataCollectionEngine));
     }
 
@@ -52,7 +52,6 @@ public sealed class GemDataCollectionEngine : IDisposable
         var outboxPayload = Reports.BuildEventReportOnTrigger(trigger);
         if (outboxPayload != null)
         {
-            // 组装完毕后投递至 Normal 通道交由 HSMS 通信层发送 S6,F11（保证 100% 零丢包）
             _bus.Publish(TopicSendS6F11, outboxPayload, priority: EventPriority.Normal);
         }
     }
@@ -62,7 +61,6 @@ public sealed class GemDataCollectionEngine : IDisposable
         if (!_vidToLimitCeidMap.TryGetValue(vid, out var limitCeid))
             return;
 
-        // E30 §4.2.4.2: 封装 LimitVariable, EventLimit, TransitionType 三个瞬时 DVVAL
         var dvSnapshot = new Dictionary<uint, object>
         {
             [_limitVariableVid] = vid,
@@ -70,12 +68,15 @@ public sealed class GemDataCollectionEngine : IDisposable
             [_transitionTypeVid] = transitionType
         };
 
-        // 越限属于高优先级事件，通过 High 通道立即触发报告生成
         _bus.Publish(
             TopicCeidTriggered,
             new CollectionEventTriggerPayload(limitCeid, dvSnapshot),
             priority: EventPriority.High);
     }
 
-    public void Dispose() => Traces.Dispose();
+    public void Dispose()
+    {
+        Limits.Dispose();
+        Traces.Dispose();
+    }
 }
